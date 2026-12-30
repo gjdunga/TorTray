@@ -1,0 +1,100 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and publish Windows x64 release
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Check tag matches Cargo.toml version
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $meta = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          $version = ($meta.packages | Where-Object { $_.name -eq "tortray" } | Select-Object -First 1).version
+          if ("v$version" -ne $tag) {
+            throw "Tag $tag does not match Cargo.toml version v$version"
+          }
+
+      - name: Build release
+        run: cargo build --release --locked
+
+      - name: Fetch Tor Expert Bundle
+        shell: pwsh
+        run: ./scripts/fetch-tor.ps1
+
+      - name: Build installer
+        shell: pwsh
+        run: ./scripts/build-installer.ps1
+
+      - name: Prepare dist
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/TorTray.exe dist/TorTray.exe
+
+      - name: Import signing key
+        shell: pwsh
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+        run: |
+          if (-not $env:GPG_PRIVATE_KEY) {
+            throw "Secret GPG_PRIVATE_KEY is not set. Add the TorTray signing secret key as an ASCII-armored key."
+          }
+          $path = Join-Path $env:RUNNER_TEMP "tortray-signing-key.asc"
+          [System.IO.File]::WriteAllText($path, $env:GPG_PRIVATE_KEY)
+          gpg --batch --import $path
+          if ($LASTEXITCODE -ne 0) { throw "gpg import failed" }
+          Remove-Item $path
+
+      - name: Sign artifacts
+        shell: pwsh
+        env:
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: ./scripts/sign-artifacts.ps1
+
+      - name: Package
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $stage = "dist/stage/TorTray"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item dist/TorTray.exe, dist/TorTray.exe.asc, dist/SHA256SUMS, dist/SHA256SUMS.asc $stage/
+          $installer = Get-ChildItem dist -Filter "TorTray-Setup-*-x64.exe" | Select-Object -First 1
+          Copy-Item $installer.FullName, "$($installer.FullName).asc" $stage/
+          Copy-Item README.md, LICENSE, SECURITY.md $stage/
+          Copy-Item dist/tortray-signing-key.asc, dist/gabriel-dungan-6877843761D5C6E6.asc $stage/
+          Copy-Item scripts/fetch-tor.ps1 $stage/
+          Compress-Archive -Path $stage -DestinationPath "dist/TorTray-$tag-windows-x64.zip"
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $installer = Get-ChildItem dist -Filter "TorTray-Setup-*-x64.exe" | Select-Object -First 1
+          $ghArgs = @(
+            "release", "create", $tag,
+            "dist/TorTray-$tag-windows-x64.zip",
+            $installer.FullName,
+            "dist/SHA256SUMS", "dist/SHA256SUMS.asc",
+            "dist/tortray-signing-key.asc", "dist/gabriel-dungan-6877843761D5C6E6.asc",
+            "--generate-notes"
+          )
+          & gh @ghArgs
+          if ($LASTEXITCODE -ne 0) { throw "gh release create failed" }

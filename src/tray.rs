@@ -237,7 +237,7 @@ fn decode_icon(bytes: &[u8]) -> Result<Icon, io::Error> {
         png::ColorType::Rgba => pixels.to_vec(),
         png::ColorType::Rgb => {
             let mut out = Vec::with_capacity(pixels.len() / 3 * 4);
-            for chunk in pixels.as_chunks::<3>().0 {
+            for chunk in pixels.chunks_exact(3) {
                 out.extend_from_slice(chunk);
                 out.push(u8::MAX);
             }
